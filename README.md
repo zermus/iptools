@@ -94,6 +94,13 @@ is one of the things 0.1.0 fixed (logging now goes to the protected
 *Planned for 0.2.0:* an optional `iptools_config.php` (never overwritten by
 releases) so upgrades become a straight file replacement.
 
+For 0.1.9, back up and reapply local settings. WHOIS, nslookup, ping and
+traceroute gain `$maxPerClient = 3`, the most shared probe slots one client can
+hold at once. Behind a reverse proxy, restore the real client IP into
+`REMOTE_ADDR` first; otherwise all visitors count as one client and share those
+three slots. Set it to `0` to turn the cap off. No database migration or new PHP
+requirement is needed.
+
 For 0.1.8, back up and reapply local settings, including any shared defaults in
 `mtr_runtime.php`. Keep the `IPTOOLSSESSID` cookie introduced in 0.1.7; no forced
 session reset is added. A writable suite `tmp/` is recommended for shared
@@ -161,7 +168,9 @@ Every tool shares the hardening layer in `iptools_common.php`:
   firewall outbound traffic from the web server.
 - **Command timeouts** (`$commandTimeout` / `$tracerouteTimeout`) so a hung
   lookup can't tie up PHP workers, and a cap on concurrent MTR runs
-  (`$maxConcurrent`).
+  (`$maxConcurrent`). WHOIS, nslookup, ping and traceroute share a pool of
+  slots, and `$maxPerClient` limits how many one client can hold (not enforced
+  on Windows).
 - **Strict input validation** (hostname/IP whitelisting) before anything
   reaches `escapeshellarg()` and the shell.
 - **Query logging** (optional, `$enableLogging`) into `logs/<tool>.log`,

@@ -167,6 +167,26 @@ if (is_resource($process)) {
             check(is_resource($slot), $tool . ' validation exit releases slot');
             iptools_probe_release($slot);
         }
+        // Three of the eight slots are busy: whether a request gets in depends on who holds them
+        foreach (['127.0.0.1' => 'The server is busy. Please try again in a minute.',
+            '192.0.2.50' => 'Invalid domain'] as $holder => $expected) {
+            $_SERVER['REMOTE_ADDR'] = $holder;
+            $slots = [];
+            for ($i = 0; $i < 3; $i++) { $slots[] = iptools_probe_acquire(8, 3); }
+            try {
+                check(count(array_filter($slots, 'is_resource')) === 3, 'three slots held by ' . $holder);
+                foreach (['whois', 'nslookup', 'ping', 'traceroute'] as $tool) {
+                    [$page, $cookie] = $toolRequest($tool);
+                    preg_match('/name="csrf" value="([a-f0-9]+)"/', $page, $match);
+                    [$body] = $toolRequest($tool, ['csrf' => $match[1], 'domain' => ['x'], 'queryType' => 'A'], $cookie);
+                    check(strpos($body, $expected) !== false && strpos($body, '<pre>') === false,
+                        $tool . ' applies the per-client cap when slots are held by ' . $holder);
+                }
+            } finally {
+                foreach ($slots as $slot) { iptools_probe_release($slot); }
+                unset($_SERVER['REMOTE_ADDR']);
+            }
+        }
         [$page, $cookie] = $toolRequest('nslookup');
         preg_match('/name="csrf" value="([a-f0-9]+)"/', $page, $match);
         [$body] = $toolRequest('nslookup', ['csrf' => $match[1], 'domain' => 'example.com', 'queryType' => ['A']], $cookie);
@@ -937,6 +957,35 @@ try {
 } finally {
     iptools_probe_release($one);
     iptools_probe_release($two);
+}
+$savedAddr = $_SERVER['REMOTE_ADDR'] ?? null;
+$slots = [];
+$acquire = function (string $ip, int $max, int $perClient) use (&$slots) {
+    $_SERVER['REMOTE_ADDR'] = $ip;
+    $slot = iptools_probe_acquire($max, $perClient);
+    if ($slot !== false) { $slots[] = $slot; }
+    return $slot;
+};
+try {
+    $first = $acquire('192.0.2.10', 4, 2);
+    check(is_resource($first) && is_resource($acquire('::ffff:192.0.2.10', 4, 2)),
+        'client gets slots up to its own cap');
+    check($acquire('192.0.2.10', 4, 2) === false, 'client over its cap is refused while slots are free');
+    check(is_resource($acquire('2001:db8:1:2::1', 4, 1)), 'another client still gets a slot');
+    check($acquire('2001:db8:1:2:ffff::9', 4, 1) === false, 'IPv6 clients are capped per /64');
+    check(is_resource($acquire('2001:db8:1:3::1', 4, 1)), 'a different /64 gets the last slot');
+    check($acquire('192.0.2.11', 4, 2) === false, 'shared cap still applies to new clients');
+    check(strpos(file_get_contents(iptools_state_dir() . '/.probe_slot_0'), '192.0.2.10') === false,
+        'slot state does not store the raw client IP');
+    iptools_probe_release($first);
+    check(is_resource($acquire('192.0.2.10', 4, 2)), 'client can reuse a slot it released');
+    foreach ($slots as $slot) { iptools_probe_release($slot); }
+    $slots = [];
+    check(is_resource($acquire('192.0.2.12', 2, 0)) && is_resource($acquire('192.0.2.10', 2, 1)),
+        'an uncapped holder is not mistaken for the previous client of that slot');
+} finally {
+    foreach ($slots as $slot) { iptools_probe_release($slot); }
+    if ($savedAddr === null) { unset($_SERVER['REMOTE_ADDR']); } else { $_SERVER['REMOTE_ADDR'] = $savedAddr; }
 }
 $code = 'require ' . var_export(dirname(__DIR__) . '/iptools_common.php', true)
     . '; $slot = iptools_probe_acquire(1); echo is_resource($slot) ? "held\n" : "failed\n"; flush(); sleep(30);';
