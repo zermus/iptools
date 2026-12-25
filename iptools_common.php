@@ -158,29 +158,101 @@ function iptools_state_open(string $file, string $context, bool $private = true)
     return $fh;
 }
 
-function iptools_probe_acquire(int $maxConcurrent) {
+/**
+ * Hashed identity of the requesting client, used by the rate limiter and the
+ * per-client probe cap. Raw IPs are never stored in the state files.
+ */
+function iptools_client_key(): string {
+    $ip  = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+    $bin = @inet_pton($ip);
+    if ($bin !== false && strlen($bin) === 16) {
+        if (iptools_ip_in_cidr($bin, '::ffff:0:0/96')) {
+            // IPv4 client seen through a dual-stack socket
+            $ip = inet_ntop(substr($bin, 12, 4));
+        } else {
+            // An IPv6 client usually controls its whole /64; count it as one
+            // client so rotating addresses can't dodge the limit
+            $ip = bin2hex(substr($bin, 0, 8)) . '/64';
+        }
+    }
+    return hash('sha256', $ip);
+}
+
+/**
+ * Take one of the shared probe slots, or return false when none is available.
+ * With $maxPerClient above zero, a client already holding that many slots is
+ * refused too, so one visitor can't occupy the whole pool.
+ *
+ * The lock on a slot file is what marks it as in use, so the kernel frees the
+ * slot if a worker dies. The file's content only names the client holding it.
+ * Windows locks also block reads, so the per-client cap has no effect there.
+ */
+function iptools_probe_acquire(int $maxConcurrent, int $maxPerClient = 0) {
     try {
         $dir = iptools_state_dir();
     } catch (RuntimeException $error) {
         error_log('Probe admission refused: invalid state directory');
         return false;
     }
-    for ($i = 0; $i < $maxConcurrent; $i++) {
-        $fh = iptools_state_open($dir . '/.probe_slot_' . $i, 'Probe admission refused');
-        if ($fh === false) {
-            return false;
-        }
-        $wouldBlock = 0;
-        if (@flock($fh, LOCK_EX | LOCK_NB, $wouldBlock)) {
-            return $fh;
-        }
-        fclose($fh);
-        if (!$wouldBlock) {
-            error_log('Probe admission refused: cannot lock slot state');
-            return false;
-        }
+    // Admissions run one at a time, so simultaneous requests from one client
+    // can't all be counted before any of them has taken a slot
+    $gate = iptools_state_open($dir . '/.probe_gate', 'Probe admission refused');
+    if ($gate === false) {
+        return false;
     }
-    return false;
+    $client   = $maxPerClient > 0 ? iptools_client_key() : '';
+    $slot     = false;
+    $admitted = false;
+    $held     = 0;
+    try {
+        if (!@flock($gate, LOCK_EX)) {
+            error_log('Probe admission refused: cannot lock admission state');
+            return false;
+        }
+        for ($i = 0; $i < $maxConcurrent; $i++) {
+            $fh = iptools_state_open($dir . '/.probe_slot_' . $i, 'Probe admission refused');
+            if ($fh === false) {
+                return false;
+            }
+            $wouldBlock = 0;
+            if (@flock($fh, LOCK_EX | LOCK_NB, $wouldBlock)) {
+                if ($slot !== false) {
+                    iptools_probe_release($fh);
+                    continue;
+                }
+                $slot = $fh;
+                if ($client === '') {
+                    break;
+                }
+                continue;
+            }
+            if (!$wouldBlock) {
+                fclose($fh);
+                error_log('Probe admission refused: cannot lock slot state');
+                return false;
+            }
+            if ($client !== '' && @stream_get_contents($fh) === $client) {
+                $held++;
+            }
+            fclose($fh);
+        }
+        if ($slot === false || ($client !== '' && $held >= $maxPerClient)) {
+            return false;
+        }
+        if (!ftruncate($slot, 0) || !rewind($slot)
+            || fwrite($slot, $client) !== strlen($client) || !fflush($slot)) {
+            error_log('Probe admission refused: cannot write slot state');
+            return false;
+        }
+        $admitted = true;
+        return $slot;
+    } finally {
+        if (!$admitted) {
+            iptools_probe_release($slot);
+        }
+        flock($gate, LOCK_UN);
+        fclose($gate);
+    }
 }
 
 function iptools_probe_release($slot): void {
@@ -196,19 +268,7 @@ function iptools_probe_release($slot): void {
  * Returns true when the limit is exceeded (the request is NOT recorded).
  */
 function iptools_rate_limited(string $tool, int $maxRequests, int $timeFrame, bool $failClosed = false): bool {
-    $ip  = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
-    $bin = @inet_pton($ip);
-    if ($bin !== false && strlen($bin) === 16) {
-        if (iptools_ip_in_cidr($bin, '::ffff:0:0/96')) {
-            // IPv4 client seen through a dual-stack socket
-            $ip = inet_ntop(substr($bin, 12, 4));
-        } else {
-            // An IPv6 client usually controls its whole /64; count it as one
-            // client so rotating addresses can't dodge the limit
-            $ip = bin2hex(substr($bin, 0, 8)) . '/64';
-        }
-    }
-    $key  = hash('sha256', $ip); // don't store raw IPs in the shared temp file
+    $key = iptools_client_key();
     try {
         $dir = iptools_state_dir();
     } catch (RuntimeException $error) {
@@ -915,5 +975,5 @@ footer {
  * Close the themed page.
  */
 function iptools_page_close(): void {
-    echo "</div>\n<footer>iptools v0.1.8 — MIT licensed — [ all systems nominal ]</footer>\n</body>\n</html>\n";
+    echo "</div>\n<footer>iptools v0.1.9 — MIT licensed — [ all systems nominal ]</footer>\n</body>\n</html>\n";
 }

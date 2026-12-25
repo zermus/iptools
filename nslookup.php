@@ -25,7 +25,8 @@ $queryTypes = [
     'PTR'  => 'PTR - Reverse Lookup',
 ];
 
-$maxConcurrent = 8;
+$maxConcurrent = 8; // Probe slots shared by whois, nslookup, ping and traceroute
+$maxPerClient  = 3; // Most of those slots one client may hold at once (0 = no cap)
 $burstRequests = 5;
 $burstWindow = 60;
 
@@ -46,7 +47,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $error = 'Rate limit exceeded. Please try again later.';
     } elseif (iptools_rate_limited('nslookup', $maxRequests, $timeFrame)) {
         $error = 'Rate limit exceeded. Please try again later.';
-    } elseif (($slot = iptools_probe_acquire($maxConcurrent)) === false) {
+    } elseif (($slot = iptools_probe_acquire($maxConcurrent, $maxPerClient)) === false) {
         $error = 'The server is busy. Please try again in a minute.';
     } else {
         try {

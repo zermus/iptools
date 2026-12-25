@@ -10,6 +10,27 @@ All notable changes to this project will be documented in this file.
   releases, so upgrades become a straight file replacement (config currently
   lives at the top of each tool file and must be re-applied after upgrading).
 
+## 0.1.9 - 2026-12-25
+
+### Security
+
+- Cap how many of the shared WHOIS, nslookup, ping and traceroute slots one
+  client can hold at once (`$maxPerClient`, default 3 of 8), so a single
+  visitor can't keep everyone else out. IPv6 clients are counted per /64, as
+  in the rate limiter.
+
+### Tests
+
+- Cover the per-client cap in the slot helper and in all four tools.
+
+### Upgrading
+
+- Back up and reapply per-tool settings; the four tools gain `$maxPerClient`.
+- Behind a reverse proxy, restore the real client IP into `REMOTE_ADDR`.
+  Otherwise all visitors count as one client and share the three slots. Set
+  `$maxPerClient = 0` to turn the cap off.
+- No database migration or new PHP requirement.
+
 ## 0.1.8 - 2026-11-26
 
 ### Security
